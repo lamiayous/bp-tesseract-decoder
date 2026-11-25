@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Compiled libraries
+*.so
+*.dylib
+*.pyd
+
+# IDE
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
+
+# Experimental results
+results/
+*.log
+
+# LDPC debugging output
+llr_last20pct_*.csv
+
+# Testing
+.pytest_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/

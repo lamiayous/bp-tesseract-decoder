@@ -1,0 +1,778 @@
+diff --git a/src_cpp/bp.hpp b/src_cpp/bp.hpp
+index 556a475..a0031c8 100644
+--- a/src_cpp/bp.hpp
++++ b/src_cpp/bp.hpp
+@@ -11,11 +11,18 @@
+ #include <chrono>
+ #include <stdexcept> // required for std::runtime_error
+ #include <set>
++#include <iostream>
++#include <numeric>
++#include <algorithm>
++#include <iomanip>
++#include <cmath>
+ 
+ #include "math.h"
+ #include "sparse_matrix_base.hpp"
+ #include "gf2sparse.hpp"
+ #include "rng.hpp"
++#include <fstream>
++
+ 
+ namespace ldpc {
+     namespace bp {
+@@ -25,6 +32,16 @@ namespace ldpc {
+             MINIMUM_SUM = 1
+         };
+ 
++        // Serial:
++        // - decodere updates messages for one vaiable nonde at a time in a fixed order
++        // - may be able to converge faster
++
++        // Parallel:
++        // All variable nodes (qubits) are updates simulatneoulsy at each iteration - makes it easier to parallelise
++
++        // serial relative:
++        // This is a serial scheduling where order of updates is dynaically adjusted -  most reliable nodes are updated first
++
+         enum BpSchedule {
+             SERIAL = 0,
+             PARALLEL = 1,
+@@ -37,6 +54,13 @@ namespace ldpc {
+             AUTO = 2
+         };
+ 
++        enum BpStoppingRule {
++            MAX = 0,
++            RES = 1,
++            LLR = 2,
++            ENTROPY = 3
++        };
++
+         const std::vector<int> NULL_INT_VECTOR = {};
+ 
+         class BpEntry : public ldpc::sparse_matrix_base::EntryBase<BpEntry> {
+@@ -59,6 +83,7 @@ namespace ldpc {
+             BpMethod bp_method;
+             BpSchedule schedule;
+             BpInputType bp_input_type;
++            BpStoppingRule bp_stopping_rule;
+             double ms_scaling_factor;
+             std::vector<uint8_t> decoding;
+             std::vector<uint8_t> candidate_syndrome;
+@@ -74,12 +99,24 @@ namespace ldpc {
+             bool random_serial_schedule;
+             ldpc::rng::RandomListShuffle<int> rng_list_shuffle;
+ 
++            int best_iter = 0;
++            int best_residual = 0;
++            double best_llr_score;
++            std::vector<uint8_t> best_decoding;
++            std::vector<double> best_log_prob_ratios;
++            // double best_bce;
++            std::vector<std::vector<double>> acf_history;
++            std::vector<double> acf_history_flat; // length = acf_T * acf_N
++            int acf_T = 0; // number of stored frames
++            int acf_N = 0;
++
+             BpDecoder(
+                     BpSparse &parity_check_matrix,
+                     std::vector<double> channel_probabilities,
+                     int maximum_iterations = 0,
+                     BpMethod bp_method = PRODUCT_SUM,
+                     BpSchedule schedule = PARALLEL,
++                    BpStoppingRule bp_stopping_rule= MAX,
+                     double min_sum_scaling_factor = 0.625,
+                     int omp_threads = 1,
+                     const std::vector<int> &serial_schedule = NULL_INT_VECTOR,
+@@ -88,7 +125,7 @@ namespace ldpc {
+                     BpInputType bp_input_type = AUTO) :
+                     pcm(parity_check_matrix), channel_probabilities(std::move(channel_probabilities)),
+                     check_count(pcm.m), bit_count(pcm.n), maximum_iterations(maximum_iterations), bp_method(bp_method),
+-                    schedule(schedule), ms_scaling_factor(min_sum_scaling_factor),
++                    schedule(schedule), ms_scaling_factor(min_sum_scaling_factor), bp_stopping_rule(bp_stopping_rule),
+                     iterations(0) //the parity check matrix is passed in by reference
+             {
+ 
+@@ -155,6 +192,196 @@ namespace ldpc {
+                     }
+                 }
+             }
++            
++            // Computes the number of unsatisifed residuals
++            int compute_residual(const std::vector<uint8_t> &syndrome) const {
++                int residual = 0;
++                for (int i = 0; i < this->check_count; i++) {
++                    if (syndrome[i] != this->candidate_syndrome[i]) {
++                        residual++;
++                    }
++                }
++                return residual;
++            }
++
++            void init_best_metrics() {
++                this->best_iter = 0;
++                this->best_residual = this->check_count + 1; //set to max possible residual + 1
++                this->best_llr_score=-1;
++                this->best_decoding.resize(this->bit_count);
++                this->best_log_prob_ratios.resize(this->bit_count);
++            }
++
++            void update_best_res_metrics(const std::vector<uint8_t> &syndrome, int iter) {
++                int residual = compute_residual(syndrome);
++                if (residual < this->best_residual) {
++                    this->best_residual = residual;
++                    this->best_iter = iter;
++                    this->best_decoding = this->decoding;
++                    this->best_log_prob_ratios = this->log_prob_ratios;
++                }
++            }
++            
++            void update_best_llr_metrics(int iter, int max_iter) {
++                double llr_score = 0;
++                int i = 0;
++                int min_iter = 0.2*max_iter;
++                // std::cout << "Min iter: "<< min_iter <<"full "<< max_iter-min_iter <<std::endl;
++                if (iter > (max_iter-min_iter)) {
++                    while (i < this->log_prob_ratios.size()) {
++                        llr_score += std::abs(this->log_prob_ratios[i]);
++                        i++;
++                    }
++                    llr_score = llr_score/i;
++                    // int residual = compute_residual(syndrome);
++                    // std::cout<<" with avg LLR score: " << llr_score << std::endl;
++                    
++                    // std::cout << std::endl;
++
++                    if (llr_score > this->best_llr_score) {
++                        // std::cout << "Updating best decoding at iteration " << iter << std::endl;
++                        // std::cout<<" with LLR score: " << llr_score << std::endl;
++                        // this->best_residual = residual;
++                        this->best_iter = iter;
++                        this->best_llr_score = llr_score;
++                        this->best_decoding = this->decoding;
++                        this->best_log_prob_ratios = this->log_prob_ratios;
++                    }
++                }
++                // else {
++                //     std::cout << "Not updating best decoding at iteration " << iter << std::endl;
++                //     std::cout<<" with LLR score: " << llr_score << std::endl;
++                // }
++            }
++
++            // code from:https://www.geeksforgeeks.org/dsa/program-find-covariance/ and https://www.geeksforgeeks.org/dsa/program-for-variance-and-standard-deviation-of-an-array/
++            static double variance(const std::vector<double>& a, int n) {
++                double sum = 0;
++                for (int i = 0; i < n; i++)
++                    sum += a[i];
++                double mean = sum/(double)n;
++
++                double sqDiff = 0;
++                for (int i = 0; i < n; i++) 
++                    sqDiff += (a[i] - mean) * 
++                            (a[i] - mean);
++                return sqDiff/(double)n;
++            }
++            static double standardDeviation(const std::vector<double>& arr, int n) {
++                return sqrt(variance(arr, n));
++            }
++            static double mean(const std::vector<double>& arr, int n) {
++                double sum = 0;
++                for (int i = 0; i < n; i++)
++                    sum = sum + arr[i];
++                return sum / (double)n;
++            }
++
++            static double covariance(const std::vector<double>& arr1, const std::vector<double>& arr2, int n) {
++                double sum = 0;
++                double mean_arr1 = mean(arr1, n);
++                double mean_arr2 = mean(arr2, n);
++                for (int i = 0; i < n; i++)
++                    sum = sum + (arr1[i] - mean_arr1) * (arr2[i] - mean_arr2);
++                return sum / (double)n;
++            }
++
++            static double correlationCoefficient(const std::vector<double>& C, const std::vector<double>& L, int n) {
++                double cov = covariance(C, L, n);
++                double sc = standardDeviation(C, n);
++                double sl = standardDeviation(L, n);
++                double denom = sc*sl;
++                const double eps = 1e-12;
++                if (!std::isfinite(denom) || denom == 0) {
++                    return 1.0;
++                }
++                                
++                return cov / denom;
++            }
++
++            void checking_llr_stability() {
++                int window_len= acf_history.size();
++                int k = 1;
++                int n = window_len - k;
++                std::vector<double> C(n);
++                std::vector<double> L(n);
++                for (int bit = 0; bit < bit_count; bit++) {
++                    for (int j = 0; j < n; j++) {
++                        L[j] = acf_history[j][bit];
++                        C[j] = acf_history[j + k][bit];
++                    }
++
++                    double rho = correlationCoefficient(C, L, n);
++                    // std::cout <<"correlation coefficient: "<<rho<<std::endl;
++
++                    double max_delta = 0.0;
++                    int max_delta_iter = -1;
++
++                    // for (int j = 0; j < window_len - 1; j++) {
++                    //     double delta = std::abs(acf_history[j + 1][bit]
++                    //                         - acf_history[j][bit]);
++                    //     if (delta > max_delta) {
++                    //         max_delta = delta;
++                    //         max_delta_iter = j;
++                    //     }
++                    // }
++
++                    // if (max_delta > 1.0) {
++                    //     std::cout << "Large LLR change at bit " << bit
++                    //             << " (max Δ = " << max_delta
++                    //             << ", between iter " << max_delta_iter
++                    //             << " and " << max_delta_iter + 1 << ")\n";
++
++                    //     std::cout << std::fixed << std::setprecision(8);
++                    //     for (size_t it = 0; it < acf_history.size(); ++it) {
++                    //         std::cout << "iter " << it << ": ";
++                    //         for (int bit = 0; bit < bit_count; ++bit) {
++                    //             std::cout << acf_history[it][bit];
++                    //             if (bit + 1 < bit_count) std::cout << ", ";
++                    //         }
++                    //         std::cout << "\n";
++                    //     }
++                    // }
++
++                    if (rho < -0.8) {
++                        // std::cout<<"updating bit "<<bit<<std::endl;
++                        log_prob_ratios[bit] = 0.2;
++                    }
++                }
++                // std::cout << std::fixed << std::setprecision(8);
++                // for (size_t it = 0; it < acf_history.size(); ++it) {
++                //     std::cout << "iter " << it << ": ";
++                //     for (int bit = 0; bit < bit_count; ++bit) {
++                //         std::cout << acf_history[it][bit];
++                //         if (bit + 1 < bit_count) std::cout << ", ";
++                //     }
++                //     std::cout << "\n";
++                // }
++
++            }
++
++            // void update_best_bce_metrics(const std::vector<uint8_t> &syndrome, int iter) {
++            //     double bce = 0;
++            //     const double eps = 1e-6;
++            //     int i =0;
++
++            //     while (i< syndrome.size()) {
++            //         int y = syndrome[i];
++            //         double p = this ->candidate_syndrome[i] ? (1.0 - eps) : eps;;
++            //         bce += -((y ? std::log(p) : 0.0) + (!y ? std::log(1.0 - p) : 0.0));
++            //         i++;
++            //     }
++            //     bce = bce/i;
++            //     std::cout<<"ENTROPY VAL:" << bce <<std::endl;
++            //     if (bce < this->best_bce){
++            //         std::cout << "Updating best decoding at iteration " << iter << std::endl;
++            //         // std::cout<<" with LLR score: " << llr_score << std::endl;
++            //         this->best_bce = bce;
++            //         this->best_iter = iter;
++            //         this->best_decoding = this->decoding;
++            //         this->best_log_prob_ratios = this->log_prob_ratios;
++            //     }
++            // }
+ 
+             std::vector<uint8_t> decode(std::vector<uint8_t> &input_vector) {
+ 
+@@ -184,15 +411,14 @@ namespace ldpc {
+                     return bp_decode_parallel(input_vector);
+                 }
+                 if (schedule == SERIAL || schedule == SERIAL_RELATIVE) {
++                    // std::cout<<"Using serial schedule 2"<<std::endl;
+                     return bp_decode_serial(input_vector);
+                 } else { throw std::runtime_error("Invalid BP schedule"); }
+ 
+             }
+ 
+             std::vector<uint8_t> &bp_decode_parallel(std::vector<uint8_t> &syndrome) {
+-
+                 this->converge = 0;
+-
+                 this->initialise_log_domain_bp();
+ 
+                 //main interation loop
+@@ -448,11 +674,49 @@ namespace ldpc {
+ 
+             }
+ 
++            void hard_decision_from_llrs_and_update_syndrome() {
++                for (int i = 0; i < this->bit_count; i++) {
++                    this->decoding[i] = (this->log_prob_ratios[i] <= 0.0) ? 1 : 0;
++                }
++                // Recompute candidate syndrome from updated decoding
++                this->candidate_syndrome = pcm.mulvec(this->decoding, this->candidate_syndrome);
++            }
++
++
+             std::vector<uint8_t> &bp_decode_serial(std::vector<uint8_t> &syndrome) {
+                 int check_index = 0;
+                 this->converge = false;
++                double beta = 1;
+                 // initialise BP
+                 this->initialise_log_domain_bp();
++                std::ofstream llr_csv;
++                llr_csv.open("llr_last20pct_24_02_2026.csv", std::ios::out);
++                llr_csv << "iter";
++                for (int bit = 0; bit < bit_count; ++bit) {
++                    llr_csv << ",q" << bit;
++                }
++                llr_csv << "\n";
++                llr_csv << std::fixed << std::setprecision(8);  
++                acf_history.clear();
++
++                if (this -> bp_stopping_rule == LLR) {
++                    // initialise best metrics
++                    this->init_best_metrics();
++                }
++
++                if (this -> bp_stopping_rule == RES) {
++                    // initialise best metrics
++                    this->init_best_metrics();
++                }
++
++                // if (this -> bp_stopping_rule == ENTROPY) {
++                //     // initialise best metrics
++                //     this->init_best_metrics();
++                // }
++                int W = 0.2 * maximum_iterations;
++                this->acf_T = 0;
++                this->acf_N = bit_count;
++                this->acf_history_flat.assign((size_t)W * (size_t)bit_count, 0.0);
+ 
+                 for (int it = 1; it <= maximum_iterations; it++) {
+ 
+@@ -482,22 +746,47 @@ namespace ldpc {
+                     }
+ 
+                     for (int bit_index: this->serial_schedule_order) {
++                        // used in the computation of messages passed betweeen nodes
+                         double temp = NAN;
++                        // Computing the initial log likelohood ratio for the current bit
+                         this->log_prob_ratios[bit_index] = std::log(
+                                 (1 - channel_probabilities[bit_index]) / channel_probabilities[bit_index]);
+                         if (this->bp_method == 0) {
++                            // iterting over all check node connected to the current bit
+                             for (auto &e: this->pcm.iterate_column(bit_index)) {
++                                // get the check node index
+                                 check_index = e.row_index;
++                                // starting value
+                                 e.check_to_bit_msg = 1.0;
++                                // computin the product of incoming messages to the check node except from the current bit
+                                 for (auto &g: this->pcm.iterate_row(check_index)) {
+                                     if (&g != &e) {
+                                         e.check_to_bit_msg *= tanh(g.bit_to_check_msg / 2);
+                                     }
+                                 }
++                                // convertying to log domain
+                                 e.check_to_bit_msg = pow(-1, syndrome[check_index]) *
+                                                      std::log((1 + e.check_to_bit_msg) / (1 - e.check_to_bit_msg));
++                                if (std::isinf(e.check_to_bit_msg)) {
++                                    e.check_to_bit_msg = (e.check_to_bit_msg > 0) ? 500.0 : -500.0;
++                                }
++                                if (std::isinf(e.check_to_bit_msg) || std::isnan(e.check_to_bit_msg)) {
++                                    std::cout << "[BP DEBUG] bad check_to_bit_msg=" << e.check_to_bit_msg 
++                                            << " at check=" << check_index 
++                                            << " bit=" << bit_index 
++                                            << " tanh_product=" << e.check_to_bit_msg
++                                            << std::endl;
++                                }
+                                 e.bit_to_check_msg = log_prob_ratios[bit_index];
+-                                this->log_prob_ratios[bit_index] += e.check_to_bit_msg;
++                                // this->log_prob_ratios[bit_index] += e.check_to_bit_msg;
++                                // updating loglikihood ratio
++                                this->log_prob_ratios[bit_index] += beta * e.check_to_bit_msg; //llr
++                                if (std::isnan(this->log_prob_ratios[bit_index])) {
++                                    std::cout << "[BP DEBUG] NaN in log_prob_ratios at bit=" << bit_index
++                                            << " after adding check_to_bit_msg=" << e.check_to_bit_msg
++                                            << " prev_llr=" << (this->log_prob_ratios[bit_index] - beta * e.check_to_bit_msg)
++                                            << std::endl;
++                                }
+                             }
+                         } else if (this->bp_method == 1) {
+                             for (auto &e: pcm.iterate_column(bit_index)) {
+@@ -527,20 +816,186 @@ namespace ldpc {
+                             this->decoding[bit_index] = 0;
+                         }
+                         temp = 0;
++                        // iterate over all edges connected to current bit node in reverse order and update the messages 
+                         for (auto &e: this->pcm.reverse_iterate_column(bit_index)) {
+                             e.bit_to_check_msg += temp;
+-                            temp += e.check_to_bit_msg;
++                            // temp += e.check_to_bit_msg;
++                            temp += beta * e.check_to_bit_msg;
+                         }
+                     }
+ 
+                     // compute the syndrome for the current candidate decoding solution
+                     this->candidate_syndrome = pcm.mulvec(decoding, candidate_syndrome);
+                     this->iterations = it;
++                    
++                    if (it > maximum_iterations-W) {
++                        // acf_history.push_back(this->log_prob_ratios);
++                        int t = it - (maximum_iterations - W) - 1; // t in [0..W-1]
++                        std::copy(this->log_prob_ratios.begin(),
++                                this->log_prob_ratios.end(),
++                                this->acf_history_flat.begin() + (size_t)t * (size_t)bit_count);
++                        this->acf_T = t + 1;
++                        // std::cout << std::fixed << std::setprecision(8);
++                        // std::cout << "iter " << it << ": ";
++                        // for (int bit = 0; bit < bit_count; ++bit) {
++                        //     std::cout << this->log_prob_ratios[bit];
++                        //     if (bit + 1 < bit_count) std::cout << ", ";
++                        // }
++                        // std::cout << "\n";
++                        llr_csv << it;
++                        for (int bit = 0; bit < bit_count; ++bit) {
++                            double llr = this->log_prob_ratios[bit];
++                            double p_err;
++                            
++                            if (llr >= 0) {
++                                // large positive LLR = likely no error, p_err near 0
++                                double ea = std::exp(-llr);
++                                p_err = ea / (1.0 + ea);
++                            } else {
++                                // large negative LLR = likely error, p_err near 1
++                                double ea = std::exp(llr);
++                                p_err = 1.0 / (1.0 + ea);
++                            }
++                            
++                            llr_csv << "," << p_err;
++                        }
++                        llr_csv << "\n";
++
++                    }
++
++                    if (this -> bp_stopping_rule == RES) {
++                        // std::cout<<"HERE" <<std::endl;
++                        // initialise best metrics
++                        this->update_best_res_metrics(syndrome, it);
++                    }
++                    if (this -> bp_stopping_rule == LLR) {
++                        // initialise best metrics
++                        this->update_best_llr_metrics(it, maximum_iterations);
++                    }
++                    // if (this -> bp_stopping_rule ==ENTROPY) {
++                    //     // initialise best metrics
++                    //     this->update_best_bce_metrics(syndrome, it);
++                    // }
++
++
++                    
++                    
+                     if (std::equal(candidate_syndrome.begin(), candidate_syndrome.end(), syndrome.begin())) {
+                         this->converge = true;
+                         return this->decoding;
+                     }
+                 }
++                if (this->bp_stopping_rule == RES) {
++                    this->decoding = this->best_decoding;
++                    this->log_prob_ratios = this->best_log_prob_ratios;
++
++                    this->candidate_syndrome = pcm.mulvec(this->decoding, this->candidate_syndrome);
++                    this->converge = std::equal(candidate_syndrome.begin(), candidate_syndrome.end(), syndrome.begin());
++                    this->iterations = this->best_iter;
++                    
++                    // std::cout<< "Best iter: "<< this->best_iter<< "| Beta: "<< beta <<std::endl;
++                    // std::cout << "[LLR] LLRs:\n";
++                    // std::cout << std::fixed << std::setprecision(10);
++                    // for (int i = 0; i < bit_count; ++i) {
++                    //     double llr = log_prob_ratios[i];
++                    //     double p_err = 1.0 / (1.0 + std::exp(llr));
++                    //     std::cout << p_err;
++                    //     if (i + 1 < bit_count) std::cout << ", ";
++                    // }
++                    // std::cout << "\n[LLR] Error indices: {";
++                    // bool first = true;
++                    // for (int i = 0; i < bit_count; ++i) {
++                    //     if (decoding[i] == 1) {
++                    //         if (!first) std::cout << ", ";
++                    //         std::cout << (i + 1);
++                    //         first = false;
++                    //     }
++                    // }
++                    // std::cout << "}\n";
++                    
++                    return this->decoding;
++                }
++
++                if (this->bp_stopping_rule == LLR) {
++                    
++                    this->decoding = this->best_decoding;
++                    this->log_prob_ratios = this->best_log_prob_ratios;
++                    
++                    hard_decision_from_llrs_and_update_syndrome();
++                    
++                    this->converge = std::equal(candidate_syndrome.begin(), candidate_syndrome.end(), syndrome.begin());
++                    this->iterations = this->best_iter;
++
++                    std::cout << "[LLR] LLRs:\n";
++                    std::cout << std::fixed << std::setprecision(10);
++                    for (int i = 0; i < bit_count; ++i) {
++                        double llr = log_prob_ratios[i];
++                        double p_err = 1.0 / (1.0 + std::exp(llr));
++                        std::cout << p_err;
++                        if (i + 1 < bit_count) std::cout << ", ";
++                    }
++                    std::cout << "\n[LLR] Error indices: {";
++                    bool first = true;
++                    for (int i = 0; i < bit_count; ++i) {
++                        if (decoding[i] == 1) {
++                            if (!first) std::cout << ", ";
++                            std::cout << (i + 1);   // <-- 1-indexed
++                            first = false;
++                        }
++                    }
++                    std::cout << "}\n";
++                    return this->decoding;
++                }
++
++                if (this -> bp_stopping_rule ==ENTROPY) {
++                    // std::cout << "[LLR] LLRs BEfore decision:\n";
++                    // std::cout << std::fixed << std::setprecision(6);
++                    // for (int i = 0; i < bit_count; ++i) {
++                    //     std::cout << log_prob_ratios[i];
++                    //     if (i + 1 < bit_count) std::cout << ", ";
++                    // }
++                    checking_llr_stability();
++                    // std::cout << "[LLR] LLRs After:\n";
++                    // std::cout << std::fixed << std::setprecision(6);
++                    // for (int i = 0; i < bit_count; ++i) {
++                    //     std::cout << log_prob_ratios[i];
++                    //     if (i + 1 < bit_count) std::cout << ", ";
++                    // }
++                    // std::cout << "\n[LLR] Decoding BEFORE hard decision:\n";
++                    // for (int i = 0; i < bit_count; ++i) {
++                    //     std::cout << int(decoding[i]);
++                    //     if (i + 1 < bit_count) std::cout << " ";
++                    // }
++                    // std::cout << "\n";
++                    hard_decision_from_llrs_and_update_syndrome();
++                    // std::cout << "[LLR] Decoding AFTER hard decision:\n";
++                    // for (int i = 0; i < bit_count; ++i) {
++                    //     std::cout << int(decoding[i]);
++                    //     if (i + 1 < bit_count) std::cout << " ";
++                    // }
++                    // std::cout << "\n";
++                    std::cout << "[LLR] LLRs:\n";
++                    std::cout << std::fixed << std::setprecision(10);
++                    for (int i = 0; i < bit_count; ++i) {
++                        double llr = log_prob_ratios[i];
++                        double p_err = 1.0 / (1.0 + std::exp(llr));
++                        std::cout << p_err;
++                        if (i + 1 < bit_count) std::cout << ", ";
++                    }
++                    std::cout << "\n[LLR] Error indices: {";
++                    bool first = true;
++                    for (int i = 0; i < bit_count; ++i) {
++                        if (decoding[i] == 1) {
++                            if (!first) std::cout << ", ";
++                            std::cout << (i + 1);   // <-- 1-indexed
++                            first = false;
++                        }
++                    }
++                    std::cout << "}\n";
++                    this->converge = std::equal(candidate_syndrome.begin(), candidate_syndrome.end(), syndrome.begin());
++                }
++                
++                this->iterations = this ->best_iter;
+                 return this->decoding;
+             }
+ 
+diff --git a/src_python/ldpc/bp_decoder/__init__.pyi b/src_python/ldpc/bp_decoder/__init__.pyi
+index 1af5956..d383b53 100644
+--- a/src_python/ldpc/bp_decoder/__init__.pyi
++++ b/src_python/ldpc/bp_decoder/__init__.pyi
+@@ -91,6 +91,13 @@ class BpDecoderBase:
+             np.ndarray: A numpy array containing the current log probability ratio vector.
+         """
+ 
++    @property
++    def acf_history(self) -> np.ndarray:
++        """
++        Returns last-20%-iterations history as shape (T, N) array.
++        T = number of frames stored, N = number of bits.
++        """
++
+     @property
+     def converge(self) -> bool:
+         """
+@@ -169,7 +176,13 @@ class BpDecoderBase:
+         Raises:
+             ValueError: If value is not a valid option.
+         """
++    @property
++    def bp_stopping_rule(self) -> str: ...
++    
++    @bp_stopping_rule.setter
++    def bp_stopping_rule(self, value: Union[str, int]) -> None: ...
+ 
++        
+     @property
+     def schedule(self) -> str:
+         """
+diff --git a/src_python/ldpc/bp_decoder/_bp_decoder.pxd b/src_python/ldpc/bp_decoder/_bp_decoder.pxd
+index dbb8d21..84946dc 100644
+--- a/src_python/ldpc/bp_decoder/_bp_decoder.pxd
++++ b/src_python/ldpc/bp_decoder/_bp_decoder.pxd
+@@ -23,6 +23,12 @@ cdef extern from "bp.hpp" namespace "ldpc::bp":
+         SERIAL = 0
+         PARALLEL = 1
+         SERIAL_RELATIVE = 2
++    
++    cdef enum BpStoppingRule:
++        MAX = 0,
++        RES = 1,
++        LLR = 2,
++        ENTROPY = 3
+ 
+     cdef cppclass BpEntry "ldpc::bp::BpEntry":
+         BpEntry() except +
+@@ -51,6 +57,7 @@ cdef extern from "bp.hpp" namespace "ldpc::bp":
+                 int maximum_iterations,
+                 BpMethod bp_method,
+                 BpSchedule schedule,
++                BpStoppingRule bp_stopping_rule,
+                 double min_sum_scaling_factor,
+                 int omp_threads,
+                 vector[int] serial_schedule,
+@@ -64,10 +71,14 @@ cdef extern from "bp.hpp" namespace "ldpc::bp":
+             int maximum_iterations
+             BpMethod bp_method
+             BpSchedule schedule
++            BpStoppingRule bp_stopping_rule
+             double ms_scaling_factor
+             vector[uint8_t] decoding
+             vector[uint8_t] candidate_syndrome
+             vector[double] log_prob_ratios
++            vector[double] acf_history_flat
++            int acf_T
++            int acf_N
+             vector[double] initial_log_prob_ratios
+             vector[double] soft_syndrome
+             vector[int] serial_schedule_order
+diff --git a/src_python/ldpc/bp_decoder/_bp_decoder.pyx b/src_python/ldpc/bp_decoder/_bp_decoder.pyx
+index f53dd94..d6bbc92 100644
+--- a/src_python/ldpc/bp_decoder/_bp_decoder.pyx
++++ b/src_python/ldpc/bp_decoder/_bp_decoder.pyx
+@@ -98,6 +98,7 @@ cdef class BpDecoderBase:
+         random_schedule_seed = kwargs.get("random_schedule_seed", 0)
+         serial_schedule_order = kwargs.get("serial_schedule_order", None)
+         channel_probs = kwargs.get("channel_probs", [None])
++        bp_stopping_rule = kwargs.get("bp_stopping_rule", 2)
+         
+         # input_vector_type = kwargs.get("input_vector_type", "auto")
+         # print(kwargs.get("input_vector_type"))
+@@ -129,7 +130,7 @@ cdef class BpDecoderBase:
+ 
+ 
+         ## initialise the decoder with default values
+-        self.bpd = new BpDecoderCpp(self.pcm[0],self._error_channel,0,PRODUCT_SUM,PARALLEL,1.0,1,self._serial_schedule_order,0,False,SYNDROME)
++        self.bpd = new BpDecoderCpp(self.pcm[0],self._error_channel,0,PRODUCT_SUM,PARALLEL,MAX,1.0,1,self._serial_schedule_order,0,False,SYNDROME)
+ 
+         ## set the decoder parameters
+         self.bp_method = bp_method
+@@ -140,6 +141,7 @@ cdef class BpDecoderBase:
+         self.random_schedule_seed = random_schedule_seed
+         self.omp_thread_count = omp_thread_count
+         self.random_serial_schedule = random_serial_schedule
++        self.bp_stopping_rule = bp_stopping_rule
+ 
+         ## the ldpc_v1 backwards compatibility
+         if isinstance(channel_probs, list) or isinstance(channel_probs, np.ndarray):
+@@ -288,6 +290,24 @@ cdef class BpDecoderBase:
+             out[i] = self.bpd.log_prob_ratios[i]
+         return out
+ 
++    @property
++    def acf_history(self) -> np.ndarray:
++        """
++        Returns last-20%-iterations history as shape (T, N) array.
++        T = number of frames stored, N = number of bits.
++        """
++        cdef int T = self.bpd.acf_T
++        cdef int N = self.bpd.acf_N
++        if T <= 0 or N <= 0:
++            return np.zeros((0, 0), dtype=np.float64)
++
++        out = np.zeros((T, N), dtype=np.float64)
++        cdef int t, i
++        for t in range(T):
++            for i in range(N):
++                out[t, i] = self.bpd.acf_history_flat[t * N + i]
++        return out
++
+     @property
+     def converge(self) -> bool:
+         """
+@@ -392,7 +412,37 @@ cdef class BpDecoderBase:
+             raise ValueError(f"BP method '{value}' is invalid. \
+                     Please choose from the following methods: \
+                     'product_sum', 'minimum_sum'")
++    @property
++    def bp_stopping_rule(self) -> str:
++        if self.bpd.bp_stopping_rule == MAX:
++            return 'max'
++        elif self.bpd.bp_stopping_rule == RES:
++            return 'res'
++        elif self.bpd.bp_stopping_rule == LLR:
++            return 'llr'
++        elif self.bpd.bp_stopping_rule == ENTROPY:
++            return 'entropy'
++        else:
++            raise ValueError(f"BP stopping rule is invalid. \
++                    Please choose from the following methods: \
++                    'max', 'res', 'llr', 'entropy'")
++    
++    @bp_stopping_rule.setter
++    def bp_stopping_rule(self, value: Union[str, int]) -> None:
++        if str(value).lower() in ['max','m','0']:
++            self.bpd.bp_stopping_rule = MAX
++        elif str(value).lower() in ['res','r','1']:
++            self.bpd.bp_stopping_rule = RES
++        elif str(value).lower() in ['llr', 'l', '2']:
++            self.bpd.bp_stopping_rule = LLR
++        elif str(value).lower() in ['entropy', 'e', '3']:
++            self.bpd.bp_stopping_rule = ENTROPY
++        else:
++            raise ValueError(f"BP stopping rule is invalid. \
++                    Please choose from the following methods: \
++                    'max', 'res', 'llr', 'entropy'")
+ 
++        
+     @property
+     def schedule(self) -> str:
+         """
+@@ -623,7 +673,7 @@ cdef class BpDecoder(BpDecoderBase):
+                  random_schedule_seed: Optional[int] = 0, serial_schedule_order: Optional[List[int]] = None, input_vector_type: str = "auto", random_serial_schedule: bool = False, **kwargs):
+ 
+         for key in kwargs.keys():
+-            if key not in ["channel_probs"]:
++            if key not in ["channel_probs", "bp_stopping_rule"]:
+                 raise ValueError(f"Unknown parameter '{key}' passed to the BpDecoder constructor.")
+ 
+         self.input_vector_type = input_vector_type
+@@ -751,7 +801,6 @@ cdef class SoftInfoBpDecoder(BpDecoderBase):
+         self.schedule = "serial"
+         self.bp_method = "minimum_sum"
+         self.input_vector_type = "syndrome"
+-
+     # def __init__(self, pcm: Union[np.ndarray, spmatrix], error_rate: Optional[float] = None,
+     #              error_channel: Optional[List[float]] = None, max_iter: Optional[int] = 0, bp_method: Optional[str] = 'minimum_sum',
+     #              ms_scaling_factor: Optional[float] = 1.0, cutoff: Optional[float] = np.inf, sigma: float = 2.0, input_vector_type: str = "syndrome"):

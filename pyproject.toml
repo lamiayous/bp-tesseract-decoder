@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bp-astar-decoder"
+version = "0.1.0"
+description = "BP-Tesseract hybrid decoder for quantum LDPC codes"
+requires-python = ">=3.10"
+
+authors = [
+    {name = "Lamia Yous"}
+]
+
+dependencies = [
+    "numpy",
+    "scipy",
+    "matplotlib",
+    "pandas",
+]
+
+[tool.setuptools.packages.find]
+include = ["decoders*", "experiments*"]
